@@ -1,0 +1,1445 @@
+--
+-- Part of rambo.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- Who may: a live session of an unlocked account that holds rambo-admin in
+-- the client rambo, checked on every request.  What a change needs, in this
+-- order: the form token of its action, a place within the limit, and the
+-- proof of the last five minutes.  Whom: an account named by its address
+-- that is neither a root account nor the own one.  The changes themselves
+-- are those of the command line; their own audit lines go nowhere, and this
+-- module writes one line with the address of the client instead, and the
+-- row the page shows.
+import Standard.String (
+    String,
+    fromSpan,
+    destroyString,
+    asSpan,
+    length
+);
+import Standard.StringBuilder (
+    StringBuilder,
+    makeStringBuilder,
+    writeByte,
+    writeString,
+    finalize
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    insertBack,
+    removeLast,
+    destroyEmpty,
+    nthRef,
+    length as bufferLength
+);
+import Standard.Text (
+    equal,
+    formatInt,
+    contains,
+    toLower,
+    trim
+);
+import Standard.Database (
+    Database,
+    Writing,
+    DbError
+);
+import Standard.FcgiServer (
+    Request
+);
+import Standard.Log (
+    Log,
+    logToNothing,
+    closeLog
+);
+import Wolly.Request (
+    requestMethod,
+    query
+);
+import Wolly.OpUrl (
+    QueryPair,
+    destroyPairs,
+    queryEscape
+);
+import Wolly.OpBase (
+    OpSettings,
+    bodyOf,
+    valueOf
+);
+import Wolly.OpClient (
+    OpClient,
+    destroyClients,
+    listClients
+);
+import Wolly.OpStore (
+    OpSession,
+    RoleGrant,
+    destroySession,
+    destroyGrants,
+    rolesFor,
+    listRoles
+);
+import Wolly.Op (
+    currentSession,
+    csrfToken,
+    csrfHolds
+);
+import Wolly.Account (
+    Account,
+    destroyAccount,
+    destroyAccounts,
+    accountById,
+    listAccounts,
+    reauthenticate
+);
+import Wolly.Passkey (
+    passkeyCount
+);
+import Wolly.Backoff (
+    BackoffRule,
+    backoffWait,
+    backoffFail,
+    backoffReset
+);
+import Wolly.Limit (
+    Verdict,
+    Allowed,
+    Limited,
+    hit,
+    tooManyRequests
+);
+import Rambo.Config (
+    Config,
+    isRoot,
+    goDurationText
+);
+import Rambo.Admin (
+    Added,
+    RoleGiven,
+    resolve,
+    addAccount,
+    resetPassword,
+    resetSecondFactor,
+    resetPasskeys,
+    setAccountName,
+    lockAccount,
+    unlockAccount,
+    grantRoleTo,
+    revokeRoleFrom
+);
+import Rambo.ManageStore (
+    adminClient,
+    adminRole,
+    AuditRow,
+    destroyAuditRows,
+    stepUpSeconds,
+    steppedUp,
+    strongSignIn,
+    stampStepUp,
+    stepUpAt,
+    keepAudit,
+    recentAudit
+);
+import Rambo.Messages (
+    Key,
+    ErrCsrf,
+    ErrForbidden,
+    ErrForm,
+    ErrManage,
+    ErrManageProtected,
+    ErrNotFound,
+    ErrReauth,
+    ErrSession,
+    ErrStepUp,
+    ErrTemporary,
+    ErrThrottled,
+    InfoManageDone,
+    InfoManageStepUp,
+    TitleConfirm,
+    TitleManage,
+    TitleManageSecret
+);
+import Rambo.Pages (
+    Frame,
+    withWho,
+    ManageRow,
+    ManageGrant,
+    ManagePair,
+    ManageEntry,
+    ManagePage,
+    ManageConfirmPage,
+    ManageSecretPage,
+    destroyManagePage,
+    destroyManageConfirmPage,
+    destroyManageSecretPage,
+    renderManage,
+    renderManageConfirm,
+    renderManageSecret,
+    whenText,
+    ipHtml
+);
+import Rambo.Web (
+    World,
+    issuerOf,
+    pepperOf,
+    totpKeyOf,
+    remoteAddr,
+    langOf,
+    say,
+    sayWith,
+    frameOf,
+    pageAnswer,
+    redirectAnswer,
+    noCookies,
+    auditLine
+);
+import Rambo.Login (
+    failPage,
+    beginDirectAnswer
+);
+
+module body Rambo.Manage is
+    function limitCount(): Int64 is
+        return 30;
+    end;
+
+    function limitWindow(): Int64 is
+        return 600;
+    end;
+
+    -- The action of the POST path, as its form token and its audit line
+    -- name it; empty for a path that is none.
+    generic [P: Region]
+    function actionOf(path: Span[Nat8, P]): Span[Nat8, Static] is
+        if equal(path, "/admin/stepup") then
+            return "admin.stepup";
+        else if equal(path, "/admin/add") then
+            return "admin.add";
+        else if equal(path, "/admin/password") then
+            return "admin.password";
+        else if equal(path, "/admin/second") then
+            return "admin.second";
+        else if equal(path, "/admin/lock") then
+            return "admin.lock";
+        else if equal(path, "/admin/unlock") then
+            return "admin.unlock";
+        else if equal(path, "/admin/name") then
+            return "admin.name";
+        else if equal(path, "/admin/grant") then
+            return "admin.grant";
+        else if equal(path, "/admin/revoke") then
+            return "admin.revoke";
+        end if;
+        return "";
+    end;
+
+    generic [P: Region]
+    function isManagePost(path: Span[Nat8, P]): Bool is
+        return spanLength(actionOf(path)) > 0;
+    end;
+
+    --- Answers
+
+    function orEmpty(found: Option[String]): String is
+        case found of
+            when Some(value as text: String) do
+                return text;
+            when None do
+                return fromSpan("");
+        end case;
+    end;
+
+    function freeCookies(cookies: Buffer[String]): Unit is
+        var rest: Buffer[String] := cookies;
+        while bufferLength(&rest) > 0 do
+            destroyString(removeLast(&!rest));
+        end while;
+        destroyEmpty(rest);
+        return nil;
+    end;
+
+    generic [L: Region]
+    function redirect(location: Span[Nat8, L]): String is
+        let cookies: Buffer[String] := noCookies();
+        let out: String := redirectAnswer(303, location, &cookies);
+        freeCookies(cookies);
+        return out;
+    end;
+
+    function answer(status: Nat16, html: String): String is
+        let cookies: Buffer[String] := noCookies();
+        let out: String := pageAnswer(status, asSpan(&html), &cookies, 0);
+        freeCookies(cookies);
+        destroyString(html);
+        return out;
+    end;
+
+    generic [W: Region]
+    function settingsOf(world: &[World, W]): &[OpSettings, W] is
+        return &(world->settings);
+    end;
+
+    generic [W: Region]
+    function configOf(world: &[World, W]): &[Config, W] is
+        return &(world->config);
+    end;
+
+    -- The frame of a page of the administration: the menu with the name and
+    -- the address of admin, who holds its role.
+    generic [Q: Region, W: Region, A: Region, L: Region]
+    function frameFor(request: &[Request, Q], world: &[World, W], admin: &[Admin, A], lang: Span[Nat8, L], title: Key,
+        error: String, info: String): Frame is
+        return withWho(frameOf(request, lang, title, error, info, "admin", csrfToken(request, settingsOf(world), "logout"), false, ""),
+            asSpan(&(admin->account.name)), asSpan(&(admin->account.email)), true);
+    end;
+
+    --- Who asks
+
+    -- The session of the request and its account, which holds the role.
+    record Admin: Linear is
+        session: OpSession;
+        account: Account;
+    end;
+
+    function destroyAdmin(admin: Admin): Unit is
+        let { session: OpSession, account: Account } := admin;
+        destroySession(session);
+        destroyAccount(account);
+        return nil;
+    end;
+
+    generic [A: Region]
+    function adminId(admin: &[Admin, A]): Span[Nat8, A] is
+        return asSpan(&(admin->account.id));
+    end;
+
+    generic [A: Region]
+    function sessionIdOf(admin: &[Admin, A]): Span[Nat8, A] is
+        return asSpan(&(admin->session.id));
+    end;
+
+    generic [A: Region]
+    function amrOf(admin: &[Admin, A]): Span[Nat8, A] is
+        return asSpan(&(admin->session.amr));
+    end;
+
+    generic [A: Region]
+    function authTimeOf(admin: &[Admin, A]): Int64 is
+        return admin->session.authTime;
+    end;
+
+    generic [A: Region]
+    function subjectOf(session: &[OpSession, A]): Span[Nat8, A] is
+        return asSpan(&(session->subject));
+    end;
+
+    generic [A: Region]
+    function lockedOf(account: &[Account, A]): Bool is
+        return account->locked;
+    end;
+
+    generic [A: Region]
+    function idOf(account: &[Account, A]): Span[Nat8, A] is
+        return asSpan(&(account->id));
+    end;
+
+    generic [A: Region]
+    function emailOfAccount(account: &[Account, A]): Span[Nat8, A] is
+        return asSpan(&(account->email));
+    end;
+
+    generic [A: Region]
+    function nameOfAccount(account: &[Account, A]): Span[Nat8, A] is
+        return asSpan(&(account->name));
+    end;
+
+    generic [Q: Region]
+    function isGet(request: &[Request, Q]): Bool is
+        let verb: String := orEmpty(requestMethod(request));
+        let get: Bool := equal(asSpan(&verb), "GET") or equal(asSpan(&verb), "HEAD");
+        destroyString(verb);
+        return get;
+    end;
+
+    -- Whether roles holds the role of the administration.
+    generic [R: Region]
+    function holdsAdmin(roles: &[Buffer[String], R]): Bool is
+        var i: Index := 0;
+        while i < bufferLength(roles) do
+            if equal(asSpan(nthRef(roles, i)), adminRole()) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    function freeStrings(texts: Buffer[String]): Unit is
+        var rest: Buffer[String] := texts;
+        while bufferLength(&rest) > 0 do
+            destroyString(removeLast(&!rest));
+        end while;
+        destroyEmpty(rest);
+        return nil;
+    end;
+
+    -- Writes the audit line of a change with the address of the client and
+    -- keeps its row; a row that cannot be kept is said in a second line.
+    generic [D: Region, L: Region, A: Region, T: Region, R: Region, C: Region]
+    function audited(db: &![Database[Writing], D], log: &![Log, L], actor: Span[Nat8, A], action: Span[Nat8, Static],
+        target: Span[Nat8, T], failed: Bool, reason: Span[Nat8, R], addr: Span[Nat8, C], now: Int64): Unit is
+        auditLine(&~log, actor, action, target, failed, reason, "", "", addr, now);
+        case keepAudit(&~db, actor, action, target, failed, reason, addr, now) of
+            when Some(value as error: DbError) do
+                auditLine(&~log, actor, action, target, true, "audit row not kept", "", "", addr, now);
+            when None do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    -- The account of the session of request when it holds the role, else
+    -- the answer: the sign-in for a GET without a session, 403 otherwise.
+    generic [Q: Region, D: Region, W: Region, L: Region]
+    function adminOf(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        action: Span[Nat8, Static], now: Int64): Either[String, Admin] is
+        let addr: String := remoteAddr(request);
+        let found: Either[DbError, Option[OpSession]] := currentSession(request, &~db, settingsOf(world), asSpan(&addr), now);
+        case found of
+            when Left(left as error: DbError) do
+                destroyString(addr);
+                return Left(left => failPage(request, 500, ErrTemporary()));
+            when Right(right as maybe: Option[OpSession]) do
+                case maybe of
+                    when None do
+                        destroyString(addr);
+                        if isGet(request) then
+                            return Left(left => beginDirectAnswer(request, &~db, world, "/admin", now));
+                        end if;
+                        return Left(left => failPage(request, 403, ErrSession()));
+                    when Some(value as session: OpSession) do
+                        case accountById(&~db, subjectOf(&session)) of
+                            when Left(left as error: DbError) do
+                                destroySession(session);
+                                destroyString(addr);
+                                return Left(left => failPage(request, 500, ErrTemporary()));
+                            when Right(right as owner: Option[Account]) do
+                                case owner of
+                                    when None do
+                                        destroySession(session);
+                                        destroyString(addr);
+                                        return Left(left => failPage(request, 403, ErrSession()));
+                                    when Some(value as account: Account) do
+                                        if lockedOf(&account) then
+                                            destroyAccount(account);
+                                            destroySession(session);
+                                            destroyString(addr);
+                                            return Left(left => failPage(request, 403, ErrSession()));
+                                        end if;
+                                        return withRole(request, &~db, &~log, session, account, action, now, addr);
+                                end case;
+                        end case;
+                end case;
+        end case;
+    end;
+
+    -- The account when it holds the role, else 403 with an audit line.
+    generic [Q: Region, D: Region, L: Region]
+    function withRole(request: &[Request, Q], db: &![Database[Writing], D], log: &![Log, L], session: OpSession,
+        account: Account, action: Span[Nat8, Static], now: Int64, addr: String): Either[String, Admin] is
+        case rolesFor(&~db, adminClient(), idOf(&account)) of
+            when Left(left as error: DbError) do
+                destroyAccount(account);
+                destroySession(session);
+                destroyString(addr);
+                return Left(left => failPage(request, 500, ErrTemporary()));
+            when Right(right as roles: Buffer[String]) do
+                let held: Bool := holdsAdmin(&roles);
+                freeStrings(roles);
+                if not held then
+                    audited(&~db, &~log, idOf(&account), action, idOf(&account), true, "no role", asSpan(&addr), now);
+                    destroyAccount(account);
+                    destroySession(session);
+                    destroyString(addr);
+                    return Left(left => failPage(request, 403, ErrForbidden()));
+                end if;
+                destroyString(addr);
+                return Right(right => Admin(session => session, account => account));
+        end case;
+    end;
+
+    --- The page
+
+    -- The address of the account id among accounts, empty when it is gone.
+    generic [A: Region, I: Region]
+    function emailAmong(accounts: &[Buffer[Account], A], id: Span[Nat8, I]): String is
+        var i: Index := 0;
+        while i < bufferLength(accounts) do
+            let account: &[Account, A] := nthRef(accounts, i);
+            if equal(idOf(account), id) then
+                return fromSpan(emailOfAccount(account));
+            end if;
+            i := i + 1;
+        end while;
+        return fromSpan("");
+    end;
+
+    -- Whether the account id may be changed here: one of accounts, not a
+    -- root account of config, not the own one.
+    generic [A: Region, I: Region, C: Region, O: Region]
+    function editableId(accounts: &[Buffer[Account], A], id: Span[Nat8, I], config: &[Config, C], own: Span[Nat8, O]): Bool is
+        var i: Index := 0;
+        while i < bufferLength(accounts) do
+            if equal(idOf(nthRef(accounts, i)), id) then
+                return not (isRoot(config, id) or equal(id, own));
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- The name of the client id among clients, the ID itself when it is gone.
+    generic [C: Region, I: Region]
+    function clientNameAmong(clients: &[Buffer[OpClient], C], id: Span[Nat8, I]): String is
+        var i: Index := 0;
+        while i < bufferLength(clients) do
+            let client: &[OpClient, C] := nthRef(clients, i);
+            if equal(asSpan(&(client->id)), id) then
+                return fromSpan(asSpan(&(client->name)));
+            end if;
+            i := i + 1;
+        end while;
+        return fromSpan(id);
+    end;
+
+    generic [G: Region]
+    function grantClient(grant: &[RoleGrant, G]): Span[Nat8, G] is
+        return asSpan(&(grant->clientId));
+    end;
+
+    generic [G: Region]
+    function grantSubject(grant: &[RoleGrant, G]): Span[Nat8, G] is
+        return asSpan(&(grant->subject));
+    end;
+
+    generic [G: Region]
+    function grantRole(grant: &[RoleGrant, G]): Span[Nat8, G] is
+        return asSpan(&(grant->role));
+    end;
+
+    -- client and role with a blank between them: the value of a pair.
+    generic [C: Region, R: Region]
+    function pairValue(client: Span[Nat8, C], role: Span[Nat8, R]): String is
+        var b: StringBuilder := makeStringBuilder();
+        writeString(&!b, client);
+        writeByte(&!b, ' ');
+        writeString(&!b, role);
+        return finalize(b);
+    end;
+
+    generic [P: Region, V: Region]
+    function hasPair(pairs: &[Buffer[ManagePair], P], value: Span[Nat8, V]): Bool is
+        var i: Index := 0;
+        while i < bufferLength(pairs) do
+            let pair: &[ManagePair, P] := nthRef(pairs, i);
+            if equal(asSpan(&(pair->value)), value) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- The roles that may be granted: each client and role held by someone,
+    -- once, but those of rambo itself.
+    generic [G: Region, C: Region]
+    function pairsOf(grants: &[Buffer[RoleGrant], G], clients: &[Buffer[OpClient], C]): Buffer[ManagePair] is
+        var pairs: Buffer[ManagePair] := allocateEmpty();
+        var i: Index := 0;
+        while i < bufferLength(grants) do
+            let grant: &[RoleGrant, G] := nthRef(grants, i);
+            if not equal(grantClient(grant), adminClient()) then
+                let value: String := pairValue(grantClient(grant), grantRole(grant));
+                if hasPair(&pairs, asSpan(&value)) then
+                    destroyString(value);
+                else
+                    let app: String := clientNameAmong(clients, grantClient(grant));
+                    var b: StringBuilder := makeStringBuilder();
+                    writeString(&!b, asSpan(&app));
+                    writeString(&!b, ": ");
+                    writeString(&!b, grantRole(grant));
+                    destroyString(app);
+                    insertBack(&!pairs, ManagePair(value => value, label => finalize(b)));
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        return pairs;
+    end;
+
+    -- The row of account as the administration shows it, current when it is
+    -- the one picked.
+    generic [A: Region, C: Region, O: Region, D: Region]
+    function rowOf(db: &![Database[Writing], D], account: &[Account, A], config: &[Config, C], own: Span[Nat8, O],
+        current: Bool): ManageRow is
+        let root: Bool := isRoot(config, idOf(account));
+        let mine: Bool := equal(idOf(account), own);
+        var count: Int64 := 0;
+        case passkeyCount(&~db, idOf(account)) of
+            when Right(right as n: Int64) do
+                count := n;
+            when Left(left as error: DbError) do
+                skip;
+        end case;
+        return ManageRow(email => fromSpan(emailOfAccount(account)), name => fromSpan(nameOfAccount(account)),
+            root => root, own => mine, locked => account->locked, oneTime => account->mustChangePassword,
+            noTotp => not account->hasTotp, passkeys => formatInt(count), editable => not (root or mine), current => current);
+    end;
+
+    -- Whether account matches the search q, already in lower case: a part
+    -- of its address or its name, any account for an empty search.
+    generic [A: Region, S: Region]
+    function matches(account: &[Account, A], q: Span[Nat8, S]): Bool is
+        if spanLength(q) = 0 then
+            return true;
+        end if;
+        let email: String := toLower(emailOfAccount(account));
+        let name: String := toLower(nameOfAccount(account));
+        let found: Bool := contains(asSpan(&email), q) or contains(asSpan(&name), q);
+        destroyString(email);
+        destroyString(name);
+        return found;
+    end;
+
+    -- The accounts the search q finds, the one at the address picked marked.
+    generic [A: Region, C: Region, O: Region, D: Region, S: Region, P: Region]
+    function rowsOf(db: &![Database[Writing], D], accounts: &[Buffer[Account], A], config: &[Config, C],
+        own: Span[Nat8, O], q: Span[Nat8, S], picked: Span[Nat8, P]): Buffer[ManageRow] is
+        let wanted: String := toLower(trim(q));
+        var rows: Buffer[ManageRow] := allocateEmpty();
+        var i: Index := 0;
+        while i < bufferLength(accounts) do
+            let account: &[Account, A] := nthRef(accounts, i);
+            if matches(account, asSpan(&wanted)) then
+                insertBack(&!rows, rowOf(&~db, account, config, own, equal(emailOfAccount(account), picked)));
+            end if;
+            i := i + 1;
+        end while;
+        destroyString(wanted);
+        return rows;
+    end;
+
+    -- The account at the address picked, none or one.
+    generic [A: Region, C: Region, O: Region, D: Region, P: Region]
+    function detailOf(db: &![Database[Writing], D], accounts: &[Buffer[Account], A], config: &[Config, C],
+        own: Span[Nat8, O], picked: Span[Nat8, P]): Buffer[ManageRow] is
+        var rows: Buffer[ManageRow] := allocateEmpty();
+        if spanLength(picked) = 0 then
+            return rows;
+        end if;
+        var i: Index := 0;
+        while i < bufferLength(accounts) do
+            let account: &[Account, A] := nthRef(accounts, i);
+            if equal(emailOfAccount(account), picked) then
+                insertBack(&!rows, rowOf(&~db, account, config, own, true));
+            end if;
+            i := i + 1;
+        end while;
+        return rows;
+    end;
+
+    -- The roles the account at the address picked holds.
+    generic [G: Region, A: Region, C: Region, K: Region, O: Region, P: Region]
+    function grantsShown(grants: &[Buffer[RoleGrant], G], accounts: &[Buffer[Account], A], clients: &[Buffer[OpClient], C],
+        config: &[Config, K], own: Span[Nat8, O], picked: Span[Nat8, P]): Buffer[ManageGrant] is
+        var shown: Buffer[ManageGrant] := allocateEmpty();
+        var i: Index := 0;
+        while i < bufferLength(grants) do
+            let grant: &[RoleGrant, G] := nthRef(grants, i);
+            let email: String := emailAmong(accounts, grantSubject(grant));
+            if (length(&email) = 0) or not equal(asSpan(&email), picked) then
+                destroyString(email);
+            else
+                let editable: Bool := (not equal(grantClient(grant), adminClient()))
+                    and editableId(accounts, grantSubject(grant), config, own);
+                insertBack(&!shown, ManageGrant(email => email, app => clientNameAmong(clients, grantClient(grant)),
+                    client => fromSpan(grantClient(grant)), role => fromSpan(grantRole(grant)), editable => editable));
+            end if;
+            i := i + 1;
+        end while;
+        return shown;
+    end;
+
+    generic [R: Region, A: Region]
+    function entriesOf(rows: &[Buffer[AuditRow], R], accounts: &[Buffer[Account], A]): Buffer[ManageEntry] is
+        var entries: Buffer[ManageEntry] := allocateEmpty();
+        var i: Index := 0;
+        while i < bufferLength(rows) do
+            let row: &[AuditRow, R] := nthRef(rows, i);
+            insertBack(&!entries, ManageEntry(at => whenText(row->at), by => emailAmong(accounts, asSpan(&(row->actor))),
+                action => fromSpan(asSpan(&(row->action))), target => emailAmong(accounts, asSpan(&(row->target))),
+                failed => row->failed, reason => fromSpan(asSpan(&(row->reason))), addr => ipHtml(asSpan(&(row->addr)))));
+            i := i + 1;
+        end while;
+        return entries;
+    end;
+
+    -- Until when the session of admin counts as proven again, 0 when not.
+    generic [D: Region, A: Region]
+    function provenUntil(db: &![Database[Writing], D], admin: &[Admin, A], now: Int64): Int64 is
+        var stamp: Int64 := 0;
+        case stepUpAt(&~db, sessionIdOf(admin)) of
+            when Right(right as at: Int64) do
+                stamp := at;
+            when Left(left as error: DbError) do
+                skip;
+        end case;
+        if not steppedUp(authTimeOf(admin), strongSignIn(amrOf(admin)), stamp, now) then
+            return 0;
+        end if;
+        var from_at: Int64 := stamp;
+        if strongSignIn(amrOf(admin)) and (authTimeOf(admin) > from_at) and (authTimeOf(admin) <= now) then
+            from_at := authTimeOf(admin);
+        end if;
+        return from_at + stepUpSeconds();
+    end;
+
+    generic [Q: Region, W: Region]
+    function token(request: &[Request, Q], world: &[World, W], action: Span[Nat8, Static]): String is
+        return csrfToken(request, settingsOf(world), action);
+    end;
+
+    -- The page for admin with status, error and info.
+    generic [Q: Region, D: Region, W: Region, A: Region]
+    function managePage(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], admin: &[Admin, A],
+        status: Nat16, error: String, info: String, now: Int64): String is
+        let lang: Span[Nat8, Static] := langOf(request);
+        let q: String := orEmpty(query(request, "q"));
+        let picked: String := orEmpty(query(request, "account"));
+        let new_flag: String := orEmpty(query(request, "new"));
+        let adding: Bool := equal(asSpan(&new_flag), "1");
+        destroyString(new_flag);
+        let until_at: Int64 := provenUntil(&~db, admin, now);
+        var until: String := fromSpan("");
+        if until_at > 0 then
+            destroyString(until);
+            until := whenText(until_at);
+        end if;
+        case listAccounts(&~db) of
+            when Left(left as e1: DbError) do
+                destroyString(until);
+                destroyString(q);
+                destroyString(picked);
+                destroyString(error);
+                destroyString(info);
+                return failPage(request, 500, ErrTemporary());
+            when Right(right as accounts: Buffer[Account]) do
+                case listClients(&~db) of
+                    when Left(left as e2: DbError) do
+                        destroyAccounts(accounts);
+                        destroyString(until);
+                        destroyString(q);
+                        destroyString(picked);
+                        destroyString(error);
+                        destroyString(info);
+                        return failPage(request, 500, ErrTemporary());
+                    when Right(right as clients: Buffer[OpClient]) do
+                        case listRoles(&~db, "", "") of
+                            when Left(left as e3: DbError) do
+                                destroyClients(clients);
+                                destroyAccounts(accounts);
+                                destroyString(until);
+                                destroyString(q);
+                                destroyString(picked);
+                                destroyString(error);
+                                destroyString(info);
+                                return failPage(request, 500, ErrTemporary());
+                            when Right(right as grants: Buffer[RoleGrant]) do
+                                var entries: Buffer[ManageEntry] := allocateEmpty();
+                                case recentAudit(&~db) of
+                                    when Right(right as rows: Buffer[AuditRow]) do
+                                        destroyEmpty(entries);
+                                        entries := entriesOf(&rows, &accounts);
+                                        destroyAuditRows(rows);
+                                    when Left(left as e4: DbError) do
+                                        skip;
+                                end case;
+                                let own: Span[Nat8, A] := adminId(admin);
+                                let shown: Buffer[ManageRow] := rowsOf(&~db, &accounts, configOf(world), own, asSpan(&q), asSpan(&picked));
+                                let detail: Buffer[ManageRow] := detailOf(&~db, &accounts, configOf(world), own, asSpan(&picked));
+                                let page: ManagePage := ManagePage(lang => fromSpan(lang),
+                                    frame => frameFor(request, world, admin, lang, TitleManage(), error, info), until => until,
+                                    csrfStepUp => token(request, world, "admin.stepup"),
+                                    csrfAdd => token(request, world, "admin.add"),
+                                    csrfPassword => token(request, world, "admin.password"),
+                                    csrfSecond => token(request, world, "admin.second"),
+                                    csrfLock => token(request, world, "admin.lock"),
+                                    csrfUnlock => token(request, world, "admin.unlock"),
+                                    csrfName => token(request, world, "admin.name"),
+                                    csrfGrant => token(request, world, "admin.grant"),
+                                    csrfRevoke => token(request, world, "admin.revoke"),
+                                    q => fromSpan(trim(asSpan(&q))), adding => adding,
+                                    accounts => shown, detail => detail,
+                                    grants => grantsShown(&grants, &accounts, &clients, configOf(world), own, asSpan(&picked)),
+                                    pairs => pairsOf(&grants, &clients), entries => entries);
+                                destroyString(q);
+                                destroyString(picked);
+                                destroyGrants(grants);
+                                destroyClients(clients);
+                                destroyAccounts(accounts);
+                                let html: String := renderManage(&page);
+                                destroyManagePage(page);
+                                return answer(status, html);
+                        end case;
+                end case;
+        end case;
+    end;
+
+    -- The note of ?done=, empty for anything else.
+    generic [Q: Region, L: Region]
+    function doneNote(request: &[Request, Q], lang: Span[Nat8, L]): String is
+        let done: String := orEmpty(query(request, "done"));
+        var note: String := fromSpan("");
+        if equal(asSpan(&done), "stepup") then
+            destroyString(note);
+            note := say(lang, InfoManageStepUp());
+        else if equal(asSpan(&done), "ok") then
+            destroyString(note);
+            note := say(lang, InfoManageDone());
+        end if;
+        destroyString(done);
+        return note;
+    end;
+
+    generic [Q: Region, D: Region, W: Region, L: Region]
+    function manage(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        now: Int64): String is
+        case adminOf(request, &~db, world, &~log, "admin.view", now) of
+            when Left(left as out: String) do
+                return out;
+            when Right(right as admin: Admin) do
+                let lang: Span[Nat8, Static] := langOf(request);
+                let out: String := managePage(request, &~db, world, &admin, 200, fromSpan(""), doneNote(request, lang), now);
+                destroyAdmin(admin);
+                return out;
+        end case;
+    end;
+
+    --- A change
+
+    generic [Q: Region, D: Region, W: Region, L: Region, P: Region]
+    function managePost(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        path: Span[Nat8, P], now: Int64): String is
+        let action: Span[Nat8, Static] := actionOf(path);
+        if spanLength(action) = 0 then
+            return failPage(request, 404, ErrNotFound());
+        end if;
+        case bodyOf(request) of
+            when None do
+                return failPage(request, 400, ErrForm());
+            when Some(value as form: Buffer[QueryPair]) do
+                case adminOf(request, &~db, world, &~log, action, now) of
+                    when Left(left as out: String) do
+                        destroyPairs(form);
+                        return out;
+                    when Right(right as admin: Admin) do
+                        let out: String := checked(request, &~db, world, &~log, &form, &admin, action, now);
+                        destroyPairs(form);
+                        destroyAdmin(admin);
+                        return out;
+                end case;
+        end case;
+    end;
+
+    -- The form token, the limit and the proof, then the change.
+    generic [Q: Region, D: Region, W: Region, L: Region, F: Region, A: Region]
+    function checked(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        form: &[Buffer[QueryPair], F], admin: &[Admin, A], action: Span[Nat8, Static], now: Int64): String is
+        let addr: String := remoteAddr(request);
+        let sent: String := valueOf(form, "csrf");
+        let holds: Bool := csrfHolds(request, settingsOf(world), action, asSpan(&sent));
+        destroyString(sent);
+        if not holds then
+            audited(&~db, &~log, adminId(admin), action, "", true, "csrf", asSpan(&addr), now);
+            destroyString(addr);
+            return failPage(request, 403, ErrCsrf());
+        end if;
+        case hit(&~db, "admin", adminId(admin), now, limitCount(), limitWindow()) of
+            when Left(left as error: DbError) do
+                destroyString(addr);
+                return failPage(request, 500, ErrTemporary());
+            when Right(right as verdict: Verdict) do
+                case verdict of
+                    when Allowed do
+                        skip;
+                    when Limited(retryAfter as retry_after: Int64) do
+                        audited(&~db, &~log, adminId(admin), action, "", true, "throttled", asSpan(&addr), now);
+                        destroyString(addr);
+                        return tooManyRequests(retry_after);
+                end case;
+        end case;
+        if equal(action, "admin.stepup") then
+            let out: String := stepUp(request, &~db, world, &~log, form, admin, asSpan(&addr), now);
+            destroyString(addr);
+            return out;
+        end if;
+        if provenUntil(&~db, admin, now) = 0 then
+            audited(&~db, &~log, adminId(admin), action, "", true, "step-up", asSpan(&addr), now);
+            destroyString(addr);
+            let lang: Span[Nat8, Static] := langOf(request);
+            return managePage(request, &~db, world, admin, 403, say(lang, ErrStepUp()), fromSpan(""), now);
+        end if;
+        let out: String := changed(request, &~db, world, &~log, form, admin, action, asSpan(&addr), now);
+        destroyString(addr);
+        return out;
+    end;
+
+    --- The proof
+
+    -- Where a proof leads back to: the account it was asked for, the form of
+    -- a new account, or the list.
+    generic [Q: Region]
+    function backAfterStepUp(request: &[Request, Q]): String is
+        let account: String := orEmpty(query(request, "account"));
+        let new_flag: String := orEmpty(query(request, "new"));
+        var b: StringBuilder := makeStringBuilder();
+        writeString(&!b, "/admin?done=stepup");
+        if length(&account) > 0 then
+            let escaped: String := queryEscape(asSpan(&account));
+            writeString(&!b, "&account=");
+            writeString(&!b, asSpan(&escaped));
+            destroyString(escaped);
+        else if equal(asSpan(&new_flag), "1") then
+            writeString(&!b, "&new=1");
+        end if;
+        destroyString(account);
+        destroyString(new_flag);
+        return finalize(b);
+    end;
+
+    function stepUpRule(): BackoffRule is
+        return BackoffRule(free => 3, base => 1, max => 900, forget => 86400);
+    end;
+
+    generic [I: Region]
+    function stepUpKey(id: Span[Nat8, I]): String is
+        var b: StringBuilder := makeStringBuilder();
+        writeString(&!b, "admin-stepup:");
+        writeString(&!b, id);
+        return finalize(b);
+    end;
+
+    -- A code as typed: its blanks left out.
+    generic [C: Region]
+    function codeOf(text: Span[Nat8, C]): String is
+        var b: StringBuilder := makeStringBuilder();
+        var i: Index := 0;
+        while i < spanLength(text) do
+            if (text[i] /= ' ') and (text[i] /= 9) then
+                writeByte(&!b, text[i]);
+            end if;
+            i := i + 1;
+        end while;
+        return finalize(b);
+    end;
+
+    generic [Q: Region, D: Region, W: Region, L: Region, F: Region, A: Region, C: Region]
+    function stepUp(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        form: &[Buffer[QueryPair], F], admin: &[Admin, A], addr: Span[Nat8, C], now: Int64): String is
+        let location: String := backAfterStepUp(request);
+        let lang: Span[Nat8, Static] := langOf(request);
+        let key: String := stepUpKey(adminId(admin));
+        var wait: Int64 := 0;
+        case backoffWait(&~db, asSpan(&key), stepUpRule(), now) of
+            when Right(right as n: Int64) do
+                wait := n;
+            when Left(left as error: DbError) do
+                skip;
+        end case;
+        if wait > 0 then
+            destroyString(key);
+            audited(&~db, &~log, adminId(admin), "admin.stepup", "", true, "throttled", addr, now);
+            let text: String := goDurationText(wait * 1000000000);
+            let out: String := managePage(request, &~db, world, admin, 429, sayWith(lang, ErrThrottled(), asSpan(&text)),
+                fromSpan(""), now);
+            destroyString(text);
+            destroyString(location);
+            return out;
+        end if;
+        let old: String := valueOf(form, "old");
+        let typed: String := valueOf(form, "code");
+        let code: String := codeOf(asSpan(&typed));
+        destroyString(typed);
+        let proof: Either[DbError, Bool] := reauthenticate(&~db, adminId(admin), asSpan(&old), asSpan(&code), pepperOf(world),
+            totpKeyOf(world), now);
+        destroyString(old);
+        destroyString(code);
+        case proof of
+            when Left(left as error: DbError) do
+                destroyString(key);
+                destroyString(location);
+                return failPage(request, 500, ErrTemporary());
+            when Right(right as holds: Bool) do
+                if not holds then
+                    case backoffFail(&~db, asSpan(&key), stepUpRule(), now) of
+                        when Some(value as error: DbError) do
+                            skip;
+                        when None do
+                            skip;
+                    end case;
+                    destroyString(key);
+                    audited(&~db, &~log, adminId(admin), "admin.stepup", "", true, "reauth", addr, now);
+                    destroyString(location);
+                    return managePage(request, &~db, world, admin, 400, say(lang, ErrReauth()), fromSpan(""), now);
+                end if;
+        end case;
+        case backoffReset(&~db, asSpan(&key)) of
+            when Some(value as error: DbError) do
+                skip;
+            when None do
+                skip;
+        end case;
+        destroyString(key);
+        case stampStepUp(&~db, sessionIdOf(admin), now) of
+            when Some(value as error: DbError) do
+                destroyString(location);
+                return failPage(request, 500, ErrTemporary());
+            when None do
+                skip;
+        end case;
+        audited(&~db, &~log, adminId(admin), "admin.stepup", "", false, "", addr, now);
+        let moved: String := redirect(asSpan(&location));
+        destroyString(location);
+        return moved;
+    end;
+
+    --- The changes
+
+    -- The account the form names by its address, when it may be changed
+    -- here; else Left the reason: unknown, root or own.
+    generic [D: Region, W: Region, F: Region, A: Region]
+    function targetOf(db: &![Database[Writing], D], world: &[World, W], form: &[Buffer[QueryPair], F],
+        admin: &[Admin, A]): Either[Span[Nat8, Static], Account] is
+        let email: String := valueOf(form, "email");
+        if length(&email) = 0 then
+            destroyString(email);
+            return Left(left => "unknown");
+        end if;
+        case resolve(&~db, asSpan(&email)) of
+            when Left(left as message: String) do
+                destroyString(message);
+                destroyString(email);
+                return Left(left => "unknown");
+            when Right(right as account: Account) do
+                destroyString(email);
+                if isRoot(configOf(world), idOf(&account)) then
+                    destroyAccount(account);
+                    return Left(left => "root");
+                end if;
+                if equal(idOf(&account), adminId(admin)) then
+                    destroyAccount(account);
+                    return Left(left => "own");
+                end if;
+                return Right(right => account);
+        end case;
+    end;
+
+    generic [F: Region]
+    function confirmed(form: &[Buffer[QueryPair], F]): Bool is
+        let answer_text: String := valueOf(form, "confirm");
+        let yes: Bool := equal(asSpan(&answer_text), "yes");
+        destroyString(answer_text);
+        return yes;
+    end;
+
+    -- The page that asks before a change of kind to account, for app,
+    -- client and role of a revocation.
+    generic [Q: Region, W: Region, M: Region, A: Region, C: Region, R: Region, P: Region]
+    function confirmPage(request: &[Request, Q], world: &[World, W], admin: &[Admin, M], kind: Span[Nat8, Static], account: &[Account, A],
+        app: String, client: Span[Nat8, C], role: Span[Nat8, R], path: Span[Nat8, P], action: Span[Nat8, Static]): String is
+        let lang: Span[Nat8, Static] := langOf(request);
+        let page: ManageConfirmPage := ManageConfirmPage(lang => fromSpan(lang),
+            frame => frameFor(request, world, admin, lang, TitleConfirm(), fromSpan(""), fromSpan("")), kind => fromSpan(kind),
+            email => fromSpan(emailOfAccount(account)), name => fromSpan(nameOfAccount(account)), app => app,
+            client => fromSpan(client), role => fromSpan(role), action => fromSpan(path),
+            csrfConfirm => token(request, world, action));
+        let html: String := renderManageConfirm(&page);
+        destroyManageConfirmPage(page);
+        return answer(200, html);
+    end;
+
+    -- The page that shows the one-time password of email and name once.
+    generic [Q: Region, W: Region, M: Region, E: Region, N: Region]
+    function secretPage(request: &[Request, Q], world: &[World, W], admin: &[Admin, M], email: Span[Nat8, E], name: Span[Nat8, N],
+        password: String): String is
+        let lang: Span[Nat8, Static] := langOf(request);
+        let page: ManageSecretPage := ManageSecretPage(lang => fromSpan(lang),
+            frame => frameFor(request, world, admin, lang, TitleManageSecret(), fromSpan(""), fromSpan("")), email => fromSpan(email),
+            name => fromSpan(name), password => password, issuer => fromSpan(issuerOf(world)));
+        let html: String := renderManageSecret(&page);
+        destroyManageSecretPage(page);
+        return answer(200, html);
+    end;
+
+    -- The page after a change refused with key and status.
+    generic [Q: Region, D: Region, W: Region, A: Region]
+    function refused(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], admin: &[Admin, A],
+        status: Nat16, key: Key, now: Int64): String is
+        let lang: Span[Nat8, Static] := langOf(request);
+        return managePage(request, &~db, world, admin, status, say(lang, key), fromSpan(""), now);
+    end;
+
+    generic [Q: Region, D: Region, W: Region, L: Region, F: Region, A: Region, C: Region]
+    function changed(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        form: &[Buffer[QueryPair], F], admin: &[Admin, A], action: Span[Nat8, Static], addr: Span[Nat8, C],
+        now: Int64): String is
+        if equal(action, "admin.add") then
+            return added(request, &~db, world, &~log, form, admin, addr, now);
+        end if;
+        case targetOf(&~db, world, form, admin) of
+            when Left(left as reason: Span[Nat8, Static]) do
+                audited(&~db, &~log, adminId(admin), action, "", true, reason, addr, now);
+                if equal(reason, "unknown") then
+                    return refused(request, &~db, world, admin, 404, ErrManage(), now);
+                end if;
+                return refused(request, &~db, world, admin, 403, ErrManageProtected(), now);
+            when Right(right as target: Account) do
+                let out: String := changedFor(request, &~db, world, &~log, form, admin, &target, action, addr, now);
+                destroyAccount(target);
+                return out;
+        end case;
+    end;
+
+    -- One role of the pairs picked in the form of a new account granted to
+    -- the account id, when it is one of the list; the audit says either way.
+    generic [D: Region, L: Region, A: Region, I: Region, V: Region, C: Region]
+    function grantOne(db: &![Database[Writing], D], log: &![Log, L], admin: &[Admin, A], id: Span[Nat8, I], value: Span[Nat8, V],
+        addr: Span[Nat8, C], now: Int64): Unit is
+        case grantable(&~db, value) of
+            when Left(left as error: DbError) do
+                audited(&~db, &~log, adminId(admin), "admin.grant", id, true, "temporary", addr, now);
+                return nil;
+            when Right(right as ok: Bool) do
+                if not ok then
+                    audited(&~db, &~log, adminId(admin), "admin.grant", id, true, "not a listed role", addr, now);
+                    return nil;
+                end if;
+        end case;
+        let blank: Index := blankIn(value);
+        let client: String := partOf(value, 0, blank);
+        let role: String := partOf(value, blank + 1, spanLength(value));
+        var quiet: Log := logToNothing();
+        let result: Either[String, RoleGiven] := grantRoleTo(&~db, &!quiet, adminId(admin), id, asSpan(&client), asSpan(&role), now);
+        closeQuiet(quiet);
+        destroyString(client);
+        destroyString(role);
+        case result of
+            when Left(left as message: String) do
+                destroyString(message);
+                audited(&~db, &~log, adminId(admin), "admin.grant", id, true, "refused", addr, now);
+            when Right(right as given: RoleGiven) do
+                let { account: String, added as is_new: Bool } := given;
+                destroyString(account);
+                audited(&~db, &~log, adminId(admin), "admin.grant", id, false, "", addr, now);
+        end case;
+        return nil;
+    end;
+
+    -- Every role picked in form, the values of its fields named pair.
+    generic [D: Region, L: Region, F: Region, A: Region, I: Region, C: Region]
+    function grantPicked(db: &![Database[Writing], D], log: &![Log, L], form: &[Buffer[QueryPair], F], admin: &[Admin, A],
+        id: Span[Nat8, I], addr: Span[Nat8, C], now: Int64): Unit is
+        var i: Index := 0;
+        while i < bufferLength(form) do
+            let field: &[QueryPair, F] := nthRef(form, i);
+            if equal(asSpan(&(field->name)), "pair") then
+                grantOne(&~db, &~log, admin, id, asSpan(&(field->value)), addr, now);
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [Q: Region, D: Region, W: Region, L: Region, F: Region, A: Region, C: Region]
+    function added(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        form: &[Buffer[QueryPair], F], admin: &[Admin, A], addr: Span[Nat8, C], now: Int64): String is
+        let email: String := valueOf(form, "email");
+        let name: String := valueOf(form, "name");
+        var quiet: Log := logToNothing();
+        let result: Either[String, Added] := addAccount(&~db, &!quiet, adminId(admin), asSpan(&email), asSpan(&name),
+            pepperOf(world), now);
+        closeQuiet(quiet);
+        case result of
+            when Left(left as message: String) do
+                destroyString(message);
+                destroyString(email);
+                destroyString(name);
+                audited(&~db, &~log, adminId(admin), "admin.add", "", true, "refused", addr, now);
+                return refused(request, &~db, world, admin, 400, ErrManage(), now);
+            when Right(right as made: Added) do
+                let { id: String, password: String } := made;
+                audited(&~db, &~log, adminId(admin), "admin.add", asSpan(&id), false, "", addr, now);
+                grantPicked(&~db, &~log, form, admin, asSpan(&id), addr, now);
+                destroyString(id);
+                let out: String := secretPage(request, world, admin, asSpan(&email), asSpan(&name), password);
+                destroyString(email);
+                destroyString(name);
+                return out;
+        end case;
+    end;
+
+    -- The answer after a change that is done or not: the page of the
+    -- account at the address whom with done, or the page that says it was
+    -- not made.
+    generic [Q: Region, D: Region, W: Region, L: Region, A: Region, T: Region, E: Region, C: Region]
+    function outcome(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        admin: &[Admin, A], action: Span[Nat8, Static], target: Span[Nat8, T], whom: Span[Nat8, E], problem: Option[String],
+        addr: Span[Nat8, C], now: Int64): String is
+        case problem of
+            when Some(value as message: String) do
+                destroyString(message);
+                audited(&~db, &~log, adminId(admin), action, target, true, "refused", addr, now);
+                return refused(request, &~db, world, admin, 400, ErrManage(), now);
+            when None do
+                audited(&~db, &~log, adminId(admin), action, target, false, "", addr, now);
+                let escaped: String := queryEscape(whom);
+                var b: StringBuilder := makeStringBuilder();
+                writeString(&!b, "/admin?done=ok&account=");
+                writeString(&!b, asSpan(&escaped));
+                destroyString(escaped);
+                let location: String := finalize(b);
+                let out: String := redirect(asSpan(&location));
+                destroyString(location);
+                return out;
+        end case;
+    end;
+
+    function problemOf(result: Either[String, String]): Option[String] is
+        case result of
+            when Left(left as message: String) do
+                return Some(value => message);
+            when Right(right as done: String) do
+                destroyString(done);
+                return None();
+        end case;
+    end;
+
+    generic [Q: Region, D: Region, W: Region, L: Region, F: Region, A: Region, T: Region, C: Region]
+    function changedFor(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        form: &[Buffer[QueryPair], F], admin: &[Admin, A], target: &[Account, T], action: Span[Nat8, Static],
+        addr: Span[Nat8, C], now: Int64): String is
+        let id: Span[Nat8, T] := idOf(target);
+        let actor: Span[Nat8, A] := adminId(admin);
+        if equal(action, "admin.password") then
+            if not confirmed(form) then
+                return confirmPage(request, world, admin, "password", target, fromSpan(""), "", "", "/admin/password", action);
+            end if;
+            var quiet: Log := logToNothing();
+            let result: Either[String, String] := resetPassword(&~db, &!quiet, actor, id, pepperOf(world), now);
+            closeQuiet(quiet);
+            case result of
+                when Left(left as message: String) do
+                    return outcome(request, &~db, world, &~log, admin, action, id, emailOfAccount(target), Some(value => message), addr, now);
+                when Right(right as password: String) do
+                    audited(&~db, &~log, actor, action, id, false, "", addr, now);
+                    return secretPage(request, world, admin, emailOfAccount(target), nameOfAccount(target), password);
+            end case;
+        else if equal(action, "admin.second") then
+            if not confirmed(form) then
+                return confirmPage(request, world, admin, "second", target, fromSpan(""), "", "", "/admin/second", action);
+            end if;
+            var quiet: Log := logToNothing();
+            var problem: Option[String] := resetSecondFactor(&~db, &!quiet, actor, id, now);
+            case problem of
+                when Some(value as message: String) do
+                    dropMessage(message);
+                    closeQuiet(quiet);
+                    return outcome(request, &~db, world, &~log, admin, action, id, emailOfAccount(target), Some(value => fromSpan("second factor")),
+                        addr, now);
+                when None do
+                    skip;
+            end case;
+            let removed: Either[String, Int64] := resetPasskeys(&~db, &!quiet, actor, id, now);
+            closeQuiet(quiet);
+            case removed of
+                when Left(left as message: String) do
+                    return outcome(request, &~db, world, &~log, admin, action, id, emailOfAccount(target), Some(value => message), addr, now);
+                when Right(right as n: Int64) do
+                    let none: Option[String] := None();
+                    return outcome(request, &~db, world, &~log, admin, action, id, emailOfAccount(target), none, addr, now);
+            end case;
+        else if equal(action, "admin.lock") then
+            if not confirmed(form) then
+                return confirmPage(request, world, admin, "lock", target, fromSpan(""), "", "", "/admin/lock", action);
+            end if;
+            var quiet: Log := logToNothing();
+            let problem: Option[String] := lockAccount(&~db, &!quiet, configOf(world), actor, id, false, now);
+            closeQuiet(quiet);
+            return outcome(request, &~db, world, &~log, admin, action, id, emailOfAccount(target), problem, addr, now);
+        else if equal(action, "admin.unlock") then
+            var quiet: Log := logToNothing();
+            let problem: Option[String] := unlockAccount(&~db, &!quiet, actor, id, now);
+            closeQuiet(quiet);
+            return outcome(request, &~db, world, &~log, admin, action, id, emailOfAccount(target), problem, addr, now);
+        else if equal(action, "admin.name") then
+            let name: String := valueOf(form, "name");
+            var quiet: Log := logToNothing();
+            let problem: Option[String] := setAccountName(&~db, &!quiet, actor, id, asSpan(&name), now);
+            closeQuiet(quiet);
+            destroyString(name);
+            return outcome(request, &~db, world, &~log, admin, action, id, emailOfAccount(target), problem, addr, now);
+        else if equal(action, "admin.grant") then
+            return granted(request, &~db, world, &~log, form, admin, target, addr, now);
+        else if equal(action, "admin.revoke") then
+            return revoked(request, &~db, world, &~log, form, admin, target, addr, now);
+        end if;
+        return failPage(request, 404, ErrNotFound());
+    end;
+
+    -- Closes the log that takes the lines of the changes; it holds nothing.
+    function closeQuiet(quiet: Log): Unit is
+        if closeLog(quiet) then
+            return nil;
+        end if;
+        return nil;
+    end;
+
+    function dropMessage(message: String): Unit is
+        destroyString(message);
+        return nil;
+    end;
+
+    -- Whether the pair value names a role that may be granted now.
+    generic [D: Region, V: Region]
+    function grantable(db: &![Database[Writing], D], value: Span[Nat8, V]): Either[DbError, Bool] is
+        case listClients(&~db) of
+            when Left(left as error: DbError) do
+                return Left(left => error);
+            when Right(right as clients: Buffer[OpClient]) do
+                case listRoles(&~db, "", "") of
+                    when Left(left as error: DbError) do
+                        destroyClients(clients);
+                        return Left(left => error);
+                    when Right(right as grants: Buffer[RoleGrant]) do
+                        let pairs: Buffer[ManagePair] := pairsOf(&grants, &clients);
+                        let found: Bool := hasPair(&pairs, value);
+                        destroyPairsShown(pairs);
+                        destroyGrants(grants);
+                        destroyClients(clients);
+                        return Right(right => found);
+                end case;
+        end case;
+    end;
+
+    function destroyPairsShown(pairs: Buffer[ManagePair]): Unit is
+        var rest: Buffer[ManagePair] := pairs;
+        while bufferLength(&rest) > 0 do
+            let { value: String, label: String } := removeLast(&!rest);
+            destroyString(value);
+            destroyString(label);
+        end while;
+        destroyEmpty(rest);
+        return nil;
+    end;
+
+    -- The index of the blank in value, its length when there is none.
+    generic [V: Region]
+    function blankIn(value: Span[Nat8, V]): Index is
+        var i: Index := 0;
+        while i < spanLength(value) do
+            if value[i] = ' ' then
+                return i;
+            end if;
+            i := i + 1;
+        end while;
+        return spanLength(value);
+    end;
+
+    generic [V: Region]
+    function partOf(value: Span[Nat8, V], from_at: Index, upto: Index): String is
+        var b: StringBuilder := makeStringBuilder();
+        var i: Index := from_at;
+        while (i < upto) and (i < spanLength(value)) do
+            writeByte(&!b, value[i]);
+            i := i + 1;
+        end while;
+        return finalize(b);
+    end;
+
+    generic [Q: Region, D: Region, W: Region, L: Region, F: Region, A: Region, T: Region, C: Region]
+    function granted(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        form: &[Buffer[QueryPair], F], admin: &[Admin, A], target: &[Account, T], addr: Span[Nat8, C], now: Int64): String is
+        let id: Span[Nat8, T] := idOf(target);
+        let value: String := valueOf(form, "pair");
+        case grantable(&~db, asSpan(&value)) of
+            when Left(left as error: DbError) do
+                destroyString(value);
+                return failPage(request, 500, ErrTemporary());
+            when Right(right as ok: Bool) do
+                if not ok then
+                    destroyString(value);
+                    audited(&~db, &~log, adminId(admin), "admin.grant", id, true, "not a listed role", addr, now);
+                    return refused(request, &~db, world, admin, 400, ErrManage(), now);
+                end if;
+        end case;
+        let blank: Index := blankIn(asSpan(&value));
+        let client: String := partOf(asSpan(&value), 0, blank);
+        let role: String := partOf(asSpan(&value), blank + 1, length(&value));
+        destroyString(value);
+        var quiet: Log := logToNothing();
+        let result: Either[String, RoleGiven] := grantRoleTo(&~db, &!quiet, adminId(admin), id, asSpan(&client), asSpan(&role),
+            now);
+        closeQuiet(quiet);
+        destroyString(client);
+        destroyString(role);
+        case result of
+            when Left(left as message: String) do
+                return outcome(request, &~db, world, &~log, admin, "admin.grant", id, emailOfAccount(target), Some(value => message), addr, now);
+            when Right(right as given: RoleGiven) do
+                let { account: String, added as is_new: Bool } := given;
+                destroyString(account);
+                let none: Option[String] := None();
+                return outcome(request, &~db, world, &~log, admin, "admin.grant", id, emailOfAccount(target), none, addr, now);
+        end case;
+    end;
+
+    generic [Q: Region, D: Region, W: Region, L: Region, F: Region, A: Region, T: Region, C: Region]
+    function revoked(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        form: &[Buffer[QueryPair], F], admin: &[Admin, A], target: &[Account, T], addr: Span[Nat8, C], now: Int64): String is
+        let id: Span[Nat8, T] := idOf(target);
+        let client: String := valueOf(form, "client");
+        let role: String := valueOf(form, "role");
+        if equal(asSpan(&client), adminClient()) then
+            destroyString(client);
+            destroyString(role);
+            audited(&~db, &~log, adminId(admin), "admin.revoke", id, true, "rambo", addr, now);
+            return refused(request, &~db, world, admin, 403, ErrManageProtected(), now);
+        end if;
+        if not confirmed(form) then
+            var app: String := fromSpan(asSpan(&client));
+            case listClients(&~db) of
+                when Right(right as clients: Buffer[OpClient]) do
+                    destroyString(app);
+                    app := clientNameAmong(&clients, asSpan(&client));
+                    destroyClients(clients);
+                when Left(left as error: DbError) do
+                    skip;
+            end case;
+            let out: String := confirmPage(request, world, admin, "revoke", target, app, asSpan(&client), asSpan(&role),
+                "/admin/revoke", "admin.revoke");
+            destroyString(client);
+            destroyString(role);
+            return out;
+        end if;
+        var quiet: Log := logToNothing();
+        let result: Either[String, String] := revokeRoleFrom(&~db, &!quiet, adminId(admin), id, asSpan(&client), asSpan(&role),
+            now);
+        closeQuiet(quiet);
+        destroyString(client);
+        destroyString(role);
+        return outcome(request, &~db, world, &~log, admin, "admin.revoke", id, emailOfAccount(target), problemOf(result), addr, now);
+    end;
+end module body.

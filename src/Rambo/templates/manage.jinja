@@ -1,0 +1,154 @@
+{#
+Part of rambo.
+
+SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+The administration as a list and its detail: the search and a new account
+on top, the accounts that match on the left, the one picked on the right
+with its name, its sign-in and its roles, and the last changes folded at
+the end.  The proof of the last five minutes is asked where a change is
+made, not before the list.  Accounts are named by address, never by ID; a
+root account and the own one have no forms.
+-#}
+{% extends "templates/layout.jinja" %}
+{% block content %}
+<div class="admin-bar">
+<form method="get" action="/admin" class="admin-search" role="search">
+<input type="search" name="q" value="{{ q }}" maxlength="254" placeholder="{{ _("ManageSearchHint") }}" aria-label="{{ _("ManageSearchHint") }}">
+<button type="submit" class="secondary">{{ _("ManageSearch") }}</button>
+</form>
+<a class="button" href="/admin?new=1">{{ _("ManageAdd") }}</a>
+</div>
+{% if until %}<p class="info">{{ _("ManageStepUpUntil") }} <span class="when">{{ until }}</span></p>{% endif %}
+<div class="admin-split{% if detail %} picked{% endif %}{% if adding %} picked{% endif %}">
+<nav class="account-list" aria-label="{{ _("ManageAccounts") }}">
+<h2>{{ _("ManageAccounts") }} <span class="count">{{ accounts|length }}</span></h2>
+{% if accounts %}<ul>
+{% for row in accounts %}<li><a href="/admin?account={{ row.email }}&amp;q={{ q }}"{% if row.current %} aria-current="true"{% endif %}>
+<span class="who">{% if row.name %}{{ row.name }}{% else %}{{ row.email }}{% endif %}</span>
+{% if row.name %}<span class="mail">{{ row.email }}</span>{% endif %}
+{% if row.root %}<span class="tag">{{ _("ManageRootTag") }}</span>{% endif %}{% if row.own %}<span class="tag">{{ _("ManageOwnTag") }}</span>{% endif %}{% if row.locked %}<span class="tag warn">{{ _("ManageLocked") }}</span>{% endif %}{% if row.oneTime %}<span class="tag">{{ _("ManageOneTime") }}</span>{% endif %}{% if row.noTotp %}<span class="tag warn">{{ _("ManageNoTotp") }}</span>{% endif %}
+</a></li>{% endfor %}
+</ul>{% else %}<p class="muted">{{ _("ManageNoMatch") }}</p>{% endif %}
+</nav>
+<div class="account-detail">
+<a class="to-list" href="/admin?q={{ q }}">{{ _("ManageAll") }}</a>
+{% if adding %}<article class="panel">
+<h2>{{ _("ManageAdd") }}</h2>
+{% if until %}<details class="stepup">
+<summary>{{ _("ManageStepUp") }}</summary>
+{% else %}<div class="stepup">
+<p><strong>{{ _("ManageStepUp") }}</strong> &ndash; {{ _("ManageStepUpHint") }}</p>
+{% endif %}<form method="post" action="/admin/stepup?new=1" id="stepup" class="row-form">
+<input type="hidden" name="csrf" value="{{ csrfStepUp }}">
+<input type="password" name="old" autocomplete="current-password" maxlength="1024" required aria-label="{{ _("AccountOldPassword") }}" placeholder="{{ _("AccountOldPassword") }}">
+<input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="7" required aria-label="{{ _("AccountCode") }}" placeholder="{{ _("AccountCode") }}">
+<button type="submit">{{ _("ManageStepUpSubmit") }}</button>
+</form>
+{% if until %}</details>{% else %}</div>{% endif %}
+<form method="post" action="/admin/add" id="add">
+<input type="hidden" name="csrf" value="{{ csrfAdd }}">
+<label>{{ _("AccountEmail") }}
+<input type="email" name="email" autocomplete="off" maxlength="254" required></label>
+<label>{{ _("AccountName") }}
+<input type="text" name="name" autocomplete="off" maxlength="128"></label>
+{% if pairs %}<fieldset class="pick-roles">
+<legend>{{ _("ManageRolesOptional") }}</legend>
+{% for pair in pairs %}<label class="check"><input type="checkbox" name="pair" value="{{ pair.value }}"> {{ pair.label }}</label>
+{% endfor %}</fieldset>{% endif %}
+<button type="submit">{{ _("ManageAddSubmit") }}</button>
+</form>
+</article>{% endif %}
+{% for row in detail %}<article class="panel">
+<header class="panel-head">
+<h2>{% if row.name %}{{ row.name }}{% else %}{{ row.email }}{% endif %}</h2>
+{% if row.name %}<p class="mail">{{ row.email }}</p>{% endif %}
+<p>{% if row.root %}<span class="tag">{{ _("ManageRootTag") }}</span> {% endif %}{% if row.own %}<span class="tag">{{ _("ManageOwnTag") }}</span> {% endif %}{% if row.locked %}<span class="tag warn">{{ _("ManageLocked") }}</span> {% endif %}{% if row.oneTime %}<span class="tag">{{ _("ManageOneTime") }}</span> {% endif %}{% if row.noTotp %}<span class="tag warn">{{ _("ManageNoTotp") }}</span> {% endif %}<span class="muted">{{ _("ManagePasskeys") }}: {{ row.passkeys }}</span></p>
+</header>
+{% if row.editable %}
+{% if until %}<details class="stepup">
+<summary>{{ _("ManageStepUp") }}</summary>
+{% else %}<div class="stepup">
+<p><strong>{{ _("ManageStepUp") }}</strong> &ndash; {{ _("ManageStepUpHint") }}</p>
+{% endif %}<form method="post" action="/admin/stepup?account={{ row.email }}" id="stepup" class="row-form">
+<input type="hidden" name="csrf" value="{{ csrfStepUp }}">
+<input type="password" name="old" autocomplete="current-password" maxlength="1024" required aria-label="{{ _("AccountOldPassword") }}" placeholder="{{ _("AccountOldPassword") }}">
+<input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="7" required aria-label="{{ _("AccountCode") }}" placeholder="{{ _("AccountCode") }}">
+<button type="submit">{{ _("ManageStepUpSubmit") }}</button>
+</form>
+{% if until %}</details>{% else %}</div>{% endif %}
+<section class="part">
+<h3>{{ _("AccountName") }}</h3>
+<form method="post" action="/admin/name" class="row-form">
+<input type="hidden" name="csrf" value="{{ csrfName }}"><input type="hidden" name="email" value="{{ row.email }}">
+<input type="text" name="name" value="{{ row.name }}" maxlength="128" aria-label="{{ _("AccountName") }}">
+<button type="submit" class="secondary">{{ _("ManageRename") }}</button>
+</form>
+</section>
+<section class="part">
+<h3>{{ _("ManageSignIn") }}</h3>
+<div class="actions">
+<form method="post" action="/admin/password">
+<input type="hidden" name="csrf" value="{{ csrfPassword }}"><input type="hidden" name="email" value="{{ row.email }}">
+<button type="submit" class="secondary">{{ _("ManageResetPassword") }}</button></form>
+<form method="post" action="/admin/second">
+<input type="hidden" name="csrf" value="{{ csrfSecond }}"><input type="hidden" name="email" value="{{ row.email }}">
+<button type="submit" class="secondary">{{ _("ManageResetSecond") }}</button></form>
+{% if row.locked %}<form method="post" action="/admin/unlock">
+<input type="hidden" name="csrf" value="{{ csrfUnlock }}"><input type="hidden" name="email" value="{{ row.email }}">
+<button type="submit">{{ _("ManageUnlock") }}</button></form>
+{% else %}<form method="post" action="/admin/lock">
+<input type="hidden" name="csrf" value="{{ csrfLock }}"><input type="hidden" name="email" value="{{ row.email }}">
+<button type="submit" class="danger">{{ _("ManageLock") }}</button></form>{% endif %}
+</div>
+</section>
+{% else %}{% if row.root %}<p class="note">{{ _("ManageRoot") }}</p>{% endif %}
+{% if row.own %}<p class="note">{{ _("ManageOwn") }}</p>{% endif %}
+{% endif %}
+<section class="part">
+<h3>{{ _("ManageRoles") }}</h3>
+{% if grants %}<table class="roles">
+<thead><tr><th>{{ _("ManageApp") }}</th><th>{{ _("ManageRole") }}</th><th></th></tr></thead>
+<tbody>
+{% for grant in grants %}<tr>
+<td data-label="{{ _("ManageApp") }}">{{ grant.app }}</td>
+<td data-label="{{ _("ManageRole") }}"><code>{{ grant.role }}</code></td>
+<td class="end">{% if grant.editable %}<form method="post" action="/admin/revoke">
+<input type="hidden" name="csrf" value="{{ csrfRevoke }}"><input type="hidden" name="email" value="{{ grant.email }}">
+<input type="hidden" name="client" value="{{ grant.client }}"><input type="hidden" name="role" value="{{ grant.role }}">
+<button type="submit" class="small secondary">{{ _("ManageRevoke") }}</button></form>{% endif %}</td>
+</tr>{% endfor %}
+</tbody>
+</table>{% else %}<p class="muted">{{ _("ManageNoGrants") }}</p>{% endif %}
+{% if row.editable %}{% if pairs %}<form method="post" action="/admin/grant" id="grant" class="row-form">
+<input type="hidden" name="csrf" value="{{ csrfGrant }}"><input type="hidden" name="email" value="{{ row.email }}">
+<select name="pair" required aria-label="{{ _("ManageRole") }}">{% for pair in pairs %}<option value="{{ pair.value }}">{{ pair.label }}</option>{% endfor %}</select>
+<button type="submit">{{ _("ManageGrantRole") }}</button>
+</form>
+<p class="muted">{{ _("ManageGrantHint") }}</p>{% endif %}{% endif %}
+</section>
+</article>{% endfor %}
+{% if detail %}{% else %}{% if adding %}{% else %}<p class="pick">{{ _("ManagePick") }}</p>{% endif %}{% endif %}
+</div>
+</div>
+
+<details class="admin-log">
+<summary>{{ _("ManageLog") }}</summary>
+{% if entries %}<div class="table-wrap">
+<table>
+<thead><tr><th>{{ _("ManageWhen") }}</th><th>{{ _("ManageBy") }}</th><th>{{ _("ManageAction") }}</th><th>{{ _("ManageWhom") }}</th><th>{{ _("ManageResult") }}</th><th>{{ _("ManageAddress") }}</th></tr></thead>
+<tbody>
+{% for entry in entries %}<tr>
+<td data-label="{{ _("ManageWhen") }}"><span class="when">{{ entry.at }}</span></td>
+<td data-label="{{ _("ManageBy") }}">{{ entry.by }}</td>
+<td data-label="{{ _("ManageAction") }}"><code>{{ entry.action }}</code></td>
+<td data-label="{{ _("ManageWhom") }}">{% if entry.target %}{{ entry.target }}{% else %}&ndash;{% endif %}</td>
+<td data-label="{{ _("ManageResult") }}">{% if entry.failed %}{{ _("ManageFailed") }}{% if entry.reason %}: {{ entry.reason }}{% endif %}{% else %}{{ _("ManageOk") }}{% endif %}</td>
+<td data-label="{{ _("ManageAddress") }}"><code class="ip">{{ entry.addr|safe }}</code></td>
+</tr>{% endfor %}
+</tbody>
+</table>
+</div>{% else %}<p class="muted">{{ _("ManageNoLog") }}</p>{% endif %}
+</details>
+{% endblock %}

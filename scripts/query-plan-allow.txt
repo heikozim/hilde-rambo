@@ -1,0 +1,6 @@
+# Whole reads that stay, each with its reason (the check of the query plans, which Wolly brings).
+unexplained Rambo.Migrate.checked -- reads the schema ledgers of the Go RAMBO database it migrates; a fresh database has none
+function Rambo.Steps.census rambo_steps -- counts the steps of sign-ins in flight, at most mostSteps (1024) rows by design after the sweep before it
+function Rambo.Migrate.checked accounts -- counts the rows of the Go RAMBO database once, when it is migrated
+function Rambo.Migrate.checked op_clients -- counts the rows of the Go RAMBO database once, when it is migrated
+function Rambo.Migrate.checked op_roles -- counts the rows of the Go RAMBO database once, when it is migrated

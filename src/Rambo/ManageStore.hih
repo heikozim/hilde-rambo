@@ -1,0 +1,159 @@
+--
+-- Part of rambo.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+"""
+What the pages of the administration keep: when a session last proved
+itself again, and the changes made there, in tables of their own.
+
+- A session counts as proven again for 300 seconds after a sign-in with a
+  second factor or a passkey, or after the password and a code on the page.
+- The stamp is kept under the ID of the session, which the browser never
+  holds; an ended session opens nothing, so its stamp is worth nothing.
+- A change is kept with who made it, what, to whom, the result, the reason
+  of a refusal and the address, never a password or a code; the rows older
+  than 400 days go when a new one comes.
+
+    case stepUpAt(&!db, sid) of
+        when Right(right as at: Int64) do
+            let fresh: Bool := steppedUp(auth_time, true, at, now);
+"""
+import Standard.String (
+    String
+);
+import Standard.Buffer (
+    Buffer,
+    length as bufferLength
+);
+import Standard.Database (
+    Database,
+    Writing,
+    DbError
+);
+
+module Rambo.ManageStore is
+    """
+    How long a proof counts for a change: 300 seconds.
+    """
+    function stepUpSeconds(): Int64
+        ensures result = 300;
+
+    """
+    How long a change is kept: 400 days in seconds.
+    """
+    function auditSeconds(): Int64
+        ensures result = 34560000;
+
+    """
+    Whether a change may be made at now: the session signed in at
+    auth_time with a second factor or a passkey (strong), or proved itself
+    again at stamp, less than stepUpSeconds before now.  A time after now,
+    and one of 0 or less, counts for nothing.
+    """
+    function steppedUp(auth_time: Int64, strong: Bool, stamp: Int64, now: Int64): Bool
+        requires now > 0;
+
+    """
+    Whether the methods amr of a sign-in hold a second factor: the word mfa
+    among them, as a code or a passkey writes it.
+    No contract: a Bool read from the words of amr.
+    """
+    generic [A: Region]
+    function strongSignIn(amr: Span[Nat8, A]): Bool;
+
+    """
+    Makes the tables rambo_admin_stepup and rambo_admin_audit with the
+    index of the time of a change, when they are not there.
+    No contract: the answer is the work of the database.
+    """
+    generic [R: Region]
+    function prepareManage(db: &![Database[Writing], R]): Option[DbError];
+
+    """
+    Keeps now as the time the session sid proved itself again.
+    No contract: the answer is the work of the database.
+    """
+    generic [R: Region, S: Region]
+    function stampStepUp(db: &![Database[Writing], R], sid: Span[Nat8, S], now: Int64): Option[DbError]
+        requires now > 0;
+
+    """
+    When the session sid last proved itself again, 0 for never.
+    No contract: the answer is the work of the database.
+    """
+    generic [R: Region, S: Region]
+    function stepUpAt(db: &![Database[Writing], R], sid: Span[Nat8, S]): Either[DbError, Int64];
+
+    """
+    Removes the stamp of the session sid, as when it signs out.
+    No contract: the answer is the work of the database.
+    """
+    generic [R: Region, S: Region]
+    function dropStepUp(db: &![Database[Writing], R], sid: Span[Nat8, S]): Option[DbError];
+
+    """
+    A change as it is kept: when, the account that made it, the action, the
+    account it was made to, empty for none, whether it failed, the reason of
+    a refusal and the address of the client.
+    """
+    record AuditRow: Linear is
+        at: Int64;
+        actor: String;
+        action: String;
+        target: String;
+        failed: Bool;
+        reason: String;
+        addr: String;
+    end;
+
+    """
+    Frees rows.
+    No contract: it only frees.
+    """
+    function destroyAuditRows(rows: Buffer[AuditRow]): Unit;
+
+    """
+    Keeps a change made at now and removes the changes older than
+    auditSeconds, in one transaction.
+    No contract: the answer is the work of the database.
+    """
+    generic [R: Region, A: Region, T: Region, E: Region, D: Region]
+    function keepAudit(db: &![Database[Writing], R], actor: Span[Nat8, A], action: Span[Nat8, Static], target: Span[Nat8, T],
+        failed: Bool, reason: Span[Nat8, E], addr: Span[Nat8, D], now: Int64): Option[DbError]
+        requires now > 0;
+
+    """
+    The most changes recentAudit gives: 50.
+    """
+    function mostAudit(): Int64
+        ensures result = 50;
+
+    """
+    The last changes, the newest first, at most mostAudit.
+    No contract: the answer is the work of the database.
+    """
+    generic [R: Region]
+    function recentAudit(db: &![Database[Writing], R]): Either[DbError, Buffer[AuditRow]];
+
+    """
+    The client whose role opens the administration: rambo.
+    """
+    function adminClient(): Span[Nat8, Static]
+        ensures spanLength(result) = 5;
+
+    """
+    The role that opens the administration: rambo-admin.
+    """
+    function adminRole(): Span[Nat8, Static]
+        ensures spanLength(result) = 11;
+
+    """
+    Whether the account id holds adminRole in adminClient; false when the
+    roles cannot be read.
+    No contract: the answer is the work of the database.
+    """
+    generic [R: Region, I: Region]
+    function holdsAdminRole(db: &![Database[Writing], R], id: Span[Nat8, I]): Bool;
+end module.

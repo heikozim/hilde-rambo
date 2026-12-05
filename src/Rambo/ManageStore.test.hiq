@@ -1,0 +1,178 @@
+--
+-- Part of rambo.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- The stamp of a proof and the changes of the administration in an SQLite
+-- database in memory, and when a change may be made.
+import Standard.Testing (
+    assertTrue,
+    assertFalse
+);
+import Standard.String (
+    String,
+    asSpan
+);
+import Standard.Buffer (
+    Buffer,
+    nthRef,
+    length as bufferLength
+);
+import Standard.Text (
+    equal
+);
+import Standard.Database (
+    Database,
+    Writing,
+    DbError,
+    closeDatabase
+);
+import Wolly.TestDb (
+    openTestDatabase
+);
+import Rambo.ManageStore (
+    AuditRow,
+    destroyAuditRows,
+    prepareManage,
+    stampStepUp,
+    stepUpAt,
+    dropStepUp,
+    keepAudit,
+    recentAudit,
+    steppedUp,
+    strongSignIn,
+    stepUpSeconds,
+    auditSeconds,
+    mostAudit
+);
+
+module body Rambo.ManageStore.Test is
+    constant now: Int64 := 1800000000;
+
+    function opened(): Database[Writing] is
+        case openTestDatabase() of
+            when Right(right as made: Database[Writing]) do
+                var db: Database[Writing] := made;
+                case prepareManage(&!db) of
+                    when Some(value as error: DbError) do
+                        closeDatabase(db);
+                        abort("the tables are not made");
+                    when None do
+                        return db;
+                end case;
+            when Left(left as error: DbError) do
+                abort("no test database");
+        end case;
+    end;
+
+    generic [R: Region, S: Region]
+    function stampOf(db: &![Database[Writing], R], sid: Span[Nat8, S]): Int64 is
+        case stepUpAt(db, sid) of
+            when Right(right as at: Int64) do
+                return at;
+            when Left(left as error: DbError) do
+                abort("the database failed");
+        end case;
+    end;
+
+    function testWindow(): Unit is
+        assertTrue(stepUpSeconds() = 300, "five minutes");
+        assertTrue(steppedUp(now - 299, true, 0, now), "a strong sign-in 299 seconds ago");
+        assertFalse(steppedUp(now - 300, true, 0, now), "a strong sign-in 300 seconds ago");
+        assertFalse(steppedUp(now - 10, false, 0, now), "a sign-in with a password alone does not count");
+        assertTrue(steppedUp(now - 3600, false, now - 299, now), "a proof on the page 299 seconds ago");
+        assertFalse(steppedUp(now - 3600, false, now - 300, now), "a proof on the page 300 seconds ago");
+        assertFalse(steppedUp(now + 5, true, now + 5, now), "a time after now counts for nothing");
+        assertFalse(steppedUp(0, false, 0, now), "never");
+        return nil;
+    end;
+
+    function testStrong(): Unit is
+        assertTrue(strongSignIn("pwd otp mfa"), "password and code");
+        assertTrue(strongSignIn("hwk user mfa"), "a passkey");
+        assertFalse(strongSignIn("pwd"), "a password alone");
+        assertFalse(strongSignIn("pwd mfax"), "a word that only begins with mfa");
+        assertFalse(strongSignIn("xmfa pwd"), "a word that only ends with mfa");
+        assertFalse(strongSignIn(""), "nothing");
+        assertTrue(strongSignIn("mfa"), "mfa alone");
+        return nil;
+    end;
+
+    function testStamp(): Unit is
+        var db: Database[Writing] := opened();
+        assertTrue(stampOf(&!db, "session-1") = 0, "never proved");
+        assertTrue(isNoError(stampStepUp(&!db, "session-1", now)), "stamped");
+        assertTrue(isNoError(stampStepUp(&!db, "session-1", now + 7)), "stamped again");
+        assertTrue(stampOf(&!db, "session-1") = now + 7, "the last stamp counts");
+        assertTrue(stampOf(&!db, "session-2") = 0, "another session has none");
+        assertTrue(isNoError(dropStepUp(&!db, "session-1")), "dropped");
+        assertTrue(stampOf(&!db, "session-1") = 0, "gone");
+        closeDatabase(db);
+        return nil;
+    end;
+
+    function isNoError(problem: Option[DbError]): Bool is
+        case problem of
+            when Some(value as error: DbError) do
+                return false;
+            when None do
+                return true;
+        end case;
+    end;
+
+    generic [R: Region]
+    function auditCount(db: &![Database[Writing], R]): Index is
+        case recentAudit(db) of
+            when Right(right as rows: Buffer[AuditRow]) do
+                let n: Index := bufferLength(&rows);
+                destroyAuditRows(rows);
+                return n;
+            when Left(left as error: DbError) do
+                abort("the database failed");
+        end case;
+    end;
+
+    -- Whether the first of rows is the refusal kept at now.
+    generic [R: Region]
+    function firstIsRefusal(rows: &[Buffer[AuditRow], R]): Bool is
+        let first: &[AuditRow, R] := nthRef(rows, 0);
+        return (first->at = now) and equal(asSpan(&(first->action)), "admin.password.reset") and first->failed
+            and equal(asSpan(&(first->reason)), "root") and equal(asSpan(&(first->target)), "target-2")
+            and equal(asSpan(&(first->actor)), "actor-1") and equal(asSpan(&(first->addr)), "192.0.2.1");
+    end;
+
+    function testAudit(): Unit is
+        var db: Database[Writing] := opened();
+        assertTrue(auditCount(&!db) = 0, "nothing kept yet");
+        assertTrue(isNoError(keepAudit(&!db, "actor-1", "admin.lock", "target-1", false, "", "192.0.2.1", now - 10)), "kept");
+        assertTrue(isNoError(keepAudit(&!db, "actor-1", "admin.password.reset", "target-2", true, "root", "192.0.2.1", now)),
+            "kept a refusal");
+        case recentAudit(&!db) of
+            when Right(right as rows: Buffer[AuditRow]) do
+                assertTrue(bufferLength(&rows) = 2, "two changes");
+                assertTrue(firstIsRefusal(&rows), "the newest first, with who, what, to whom, why and from where");
+                destroyAuditRows(rows);
+            when Left(left as error: DbError) do
+                assertTrue(false, "read back");
+        end case;
+        -- a change 400 days later removes the ones older than 400 days
+        assertTrue(isNoError(keepAudit(&!db, "actor-1", "admin.unlock", "target-1", false, "", "192.0.2.1",
+            now + auditSeconds())), "kept later");
+        assertTrue(auditCount(&!db) = 2, "the oldest is gone, the one exactly 400 days back stays");
+        closeDatabase(db);
+        return nil;
+    end;
+
+    function testMost(): Unit is
+        var db: Database[Writing] := opened();
+        var i: Int64 := 0;
+        while i < (mostAudit() + 5) do
+            assertTrue(isNoError(keepAudit(&!db, "a", "admin.unlock", "t", false, "", "", now + i)), "kept");
+            i := i + 1;
+        end while;
+        assertTrue(auditCount(&!db) = 50, "at most 50 come back");
+        closeDatabase(db);
+        return nil;
+    end;
+end module body.

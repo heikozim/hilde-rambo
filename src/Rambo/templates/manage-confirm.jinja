@@ -1,0 +1,31 @@
+{#
+Part of rambo.
+
+SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+The question before a change of the administration that cannot be taken
+back: what it does, to which account by address and name, and for a
+revocation the app and the role.  Only the second form with confirm=yes
+makes the change.
+-#}
+{% extends "templates/layout.jinja" %}
+{% block content %}
+<article class="panel narrow">
+<p class="lead">{% if kind == "password" %}{{ _("ManageConfirmPassword") }}{% endif %}{% if kind == "second" %}{{ _("ManageConfirmSecond") }}{% endif %}{% if kind == "lock" %}{{ _("ManageConfirmLock") }}{% endif %}{% if kind == "revoke" %}{{ _("ManageConfirmRevoke") }}{% endif %}</p>
+<dl class="facts">
+<dt>{{ _("AccountEmail") }}</dt><dd>{{ email }}</dd>
+<dt>{{ _("AccountName") }}</dt><dd>{% if name %}{{ name }}{% else %}&ndash;{% endif %}</dd>
+{% if kind == "revoke" %}<dt>{{ _("ManageApp") }}</dt><dd>{{ app }}</dd>
+<dt>{{ _("ManageRole") }}</dt><dd><code>{{ role }}</code></dd>{% endif %}
+</dl>
+<form method="post" action="{{ action }}" id="confirm">
+<input type="hidden" name="csrf" value="{{ csrfConfirm }}">
+<input type="hidden" name="email" value="{{ email }}">
+{% if kind == "revoke" %}<input type="hidden" name="client" value="{{ client }}"><input type="hidden" name="role" value="{{ role }}">{% endif %}
+<input type="hidden" name="confirm" value="yes">
+<button type="submit" class="danger">{{ _("ManageConfirmSubmit") }}</button>
+</form>
+<p><a href="/admin?account={{ email }}">{{ _("CommonCancel") }}</a></p>
+</article>
+{% endblock %}

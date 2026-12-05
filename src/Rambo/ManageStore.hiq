@@ -1,0 +1,247 @@
+--
+-- Part of rambo.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.String (
+    String,
+    fromSpan,
+    asSpan,
+    destroyString
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    insertBack,
+    removeLast,
+    destroyEmpty,
+    length as bufferLength
+);
+import Standard.Text (
+    equal
+);
+import Standard.Database (
+    Database,
+    Writing,
+    DbError,
+    Cursor,
+    Transaction,
+    Values,
+    noValues,
+    withInt64,
+    withText,
+    start,
+    execute,
+    advance,
+    columnInt64,
+    columnText,
+    finish,
+    begin,
+    commit,
+    rollback
+);
+import Wolly.OpStore (
+    rolesFor
+);
+
+module body Rambo.ManageStore is
+    constant make_stepup: Span[Nat8, Static] := "CREATE TABLE IF NOT EXISTS rambo_admin_stepup (session TEXT PRIMARY KEY, at INTEGER NOT NULL) STRICT";
+    constant put_stepup: Span[Nat8, Static] := "INSERT INTO rambo_admin_stepup (session, at) VALUES (?, ?) ON CONFLICT (session) DO UPDATE SET at = excluded.at";
+    constant get_stepup: Span[Nat8, Static] := "SELECT at FROM rambo_admin_stepup WHERE session = ?";
+    constant drop_stepup: Span[Nat8, Static] := "DELETE FROM rambo_admin_stepup WHERE session = ?";
+    constant make_audit: Span[Nat8, Static] := "CREATE TABLE IF NOT EXISTS rambo_admin_audit (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, failed INTEGER NOT NULL, reason TEXT NOT NULL, addr TEXT NOT NULL) STRICT";
+    constant make_audit_index: Span[Nat8, Static] := "CREATE INDEX IF NOT EXISTS rambo_admin_audit_at ON rambo_admin_audit (at)";
+    constant put_audit: Span[Nat8, Static] := "INSERT INTO rambo_admin_audit (at, actor, action, target, failed, reason, addr) VALUES (?, ?, ?, ?, ?, ?, ?)";
+    constant prune_audit: Span[Nat8, Static] := "DELETE FROM rambo_admin_audit WHERE at < ?";
+    constant last_audit: Span[Nat8, Static] := "SELECT at, actor, action, target, failed, reason, addr FROM rambo_admin_audit WHERE at > 0 ORDER BY at DESC LIMIT ?";
+
+    function stepUpSeconds(): Int64 is
+        return 300;
+    end;
+
+    function auditSeconds(): Int64 is
+        return 34560000;
+    end;
+
+    function mostAudit(): Int64 is
+        return 50;
+    end;
+
+    function steppedUp(auth_time: Int64, strong: Bool, stamp: Int64, now: Int64): Bool is
+        if strong and (auth_time > 0) and (auth_time <= now) and ((now - auth_time) < stepUpSeconds()) then
+            return true;
+        end if;
+        return (stamp > 0) and (stamp <= now) and ((now - stamp) < stepUpSeconds());
+    end;
+
+    generic [A: Region]
+    function strongSignIn(amr: Span[Nat8, A]): Bool is
+        var i: Index := 0;
+        var from_at: Index := 0;
+        while i <= spanLength(amr) do
+            if (i = spanLength(amr)) or (amr[i] = ' ') then
+                if (i - from_at) = 3 then
+                    if ((amr[from_at] = 'm') and (amr[from_at + 1] = 'f')) and (amr[from_at + 2] = 'a') then
+                        return true;
+                    end if;
+                end if;
+                from_at := i + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    function failure(result: Either[DbError, Nat64]): Option[DbError] is
+        case result of
+            when Left(left as error: DbError) do
+                return Some(value => error);
+            when Right(right as changed: Nat64) do
+                return None();
+        end case;
+    end;
+
+    generic [R: Region]
+    function prepareManage(db: &![Database[Writing], R]): Option[DbError] is
+        case failure(execute(&~db, make_stepup, noValues())) of
+            when Some(value as error: DbError) do
+                return Some(value => error);
+            when None do
+                skip;
+        end case;
+        case failure(execute(&~db, make_audit, noValues())) of
+            when Some(value as error: DbError) do
+                return Some(value => error);
+            when None do
+                skip;
+        end case;
+        return failure(execute(&~db, make_audit_index, noValues()));
+    end;
+
+    generic [R: Region, S: Region]
+    function stampStepUp(db: &![Database[Writing], R], sid: Span[Nat8, S], now: Int64): Option[DbError] is
+        return failure(execute(&~db, put_stepup, withInt64(withText(noValues(), sid), now)));
+    end;
+
+    generic [R: Region, S: Region]
+    function stepUpAt(db: &![Database[Writing], R], sid: Span[Nat8, S]): Either[DbError, Int64] is
+        var cursor: Cursor := start(&~db, get_stepup, withText(noValues(), sid));
+        var at: Int64 := 0;
+        if advance(&!cursor) then
+            at := columnInt64(&cursor, 0);
+        end if;
+        case finish(&~db, cursor) of
+            when Some(value as error: DbError) do
+                return Left(left => error);
+            when None do
+                return Right(right => at);
+        end case;
+    end;
+
+    generic [R: Region, S: Region]
+    function dropStepUp(db: &![Database[Writing], R], sid: Span[Nat8, S]): Option[DbError] is
+        return failure(execute(&~db, drop_stepup, withText(noValues(), sid)));
+    end;
+
+    function destroyAuditRows(rows: Buffer[AuditRow]): Unit is
+        var rest: Buffer[AuditRow] := rows;
+        while bufferLength(&rest) > 0 do
+            let { at: Int64, actor: String, action: String, target: String, failed: Bool, reason: String,
+                addr: String } := removeLast(&!rest);
+            destroyString(actor);
+            destroyString(action);
+            destroyString(target);
+            destroyString(reason);
+            destroyString(addr);
+        end while;
+        destroyEmpty(rest);
+        return nil;
+    end;
+
+    function flag(failed: Bool): Int64 is
+        if failed then
+            return 1;
+        end if;
+        return 0;
+    end;
+
+    generic [R: Region, A: Region, T: Region, E: Region, D: Region]
+    function keepAudit(db: &![Database[Writing], R], actor: Span[Nat8, A], action: Span[Nat8, Static], target: Span[Nat8, T],
+        failed: Bool, reason: Span[Nat8, E], addr: Span[Nat8, D], now: Int64): Option[DbError] is
+        case begin(&~db) of
+            when Left(left as error: DbError) do
+                return Some(value => error);
+            when Right(right as transaction: Transaction) do
+                let values: Values := withText(withText(withInt64(withText(withText(withText(withInt64(noValues(), now), actor),
+                    action), target), flag(failed)), reason), addr);
+                case failure(execute(&~db, put_audit, values)) of
+                    when Some(value as error: DbError) do
+                        rollback(&~db, transaction);
+                        return Some(value => error);
+                    when None do
+                        skip;
+                end case;
+                case failure(execute(&~db, prune_audit, withInt64(noValues(), now - auditSeconds()))) of
+                    when Some(value as error: DbError) do
+                        rollback(&~db, transaction);
+                        return Some(value => error);
+                    when None do
+                        skip;
+                end case;
+                case commit(&~db, transaction) of
+                    when Left(left as error: DbError) do
+                        return Some(value => error);
+                    when Right(right as done: Unit) do
+                        return None();
+                end case;
+        end case;
+    end;
+
+    generic [R: Region]
+    function recentAudit(db: &![Database[Writing], R]): Either[DbError, Buffer[AuditRow]] is
+        var cursor: Cursor := start(&~db, last_audit, withInt64(noValues(), mostAudit()));
+        var rows: Buffer[AuditRow] := allocateEmpty();
+        while advance(&!cursor) do
+            insertBack(&!rows, AuditRow(at => columnInt64(&cursor, 0), actor => fromSpan(columnText(&cursor, 1)),
+                action => fromSpan(columnText(&cursor, 2)), target => fromSpan(columnText(&cursor, 3)),
+                failed => columnInt64(&cursor, 4) /= 0, reason => fromSpan(columnText(&cursor, 5)),
+                addr => fromSpan(columnText(&cursor, 6))));
+        end while;
+        case finish(&~db, cursor) of
+            when Some(value as error: DbError) do
+                destroyAuditRows(rows);
+                return Left(left => error);
+            when None do
+                return Right(right => rows);
+        end case;
+    end;
+
+    function adminClient(): Span[Nat8, Static] is
+        return "rambo";
+    end;
+
+    function adminRole(): Span[Nat8, Static] is
+        return "rambo-admin";
+    end;
+
+    generic [R: Region, I: Region]
+    function holdsAdminRole(db: &![Database[Writing], R], id: Span[Nat8, I]): Bool is
+        case rolesFor(&~db, adminClient(), id) of
+            when Left(left as error: DbError) do
+                return false;
+            when Right(right as roles: Buffer[String]) do
+                var rest: Buffer[String] := roles;
+                var held: Bool := false;
+                while bufferLength(&rest) > 0 do
+                    let role: String := removeLast(&!rest);
+                    if equal(asSpan(&role), adminRole()) then
+                        held := true;
+                    end if;
+                    destroyString(role);
+                end while;
+                destroyEmpty(rest);
+                return held;
+        end case;
+    end;
+end module body.

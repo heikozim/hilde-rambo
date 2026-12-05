@@ -1,0 +1,86 @@
+--
+-- Part of rambo.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+"""
+The administration of the accounts in the browser, at /admin: the list,
+a new account with its one-time password shown once, a new one-time
+password, the second factor reset, the name, locking and unlocking, and
+roles granted and revoked from lists.
+
+- Only an account that holds the role rambo-admin in the client rambo
+  sees the page; everybody else gets 403.
+- Every change asks for a proof of the last five minutes: a sign-in with a
+  second factor or a passkey, or the password and a code on the page; for
+  the form token of its action; and for a place within the limit of 30
+  changes in 10 minutes per account.
+- A change that cannot be taken back asks once more on a page of its own.
+- A root account and the own account are shown and never changed here; the
+  roles of rambo itself, the clients, the keys and the configuration stay
+  with the command line.
+- Each change and each refusal writes an audit line with the address of
+  the client and a row the page shows, never a password or a code.
+
+    let page: String := manage(request, &!db, &world, &!log, now);
+"""
+import Standard.String (
+    String,
+    length
+);
+import Standard.Database (
+    Database,
+    Writing
+);
+import Standard.FcgiServer (
+    Request
+);
+import Standard.Log (
+    Log
+);
+import Rambo.Web (
+    World
+);
+
+module Rambo.Manage is
+    """
+    The most changes one account makes within limitWindow: 30.
+    """
+    function limitCount(): Int64
+        ensures result = 30;
+
+    """
+    The window of limitCount in seconds: 600.
+    """
+    function limitWindow(): Int64
+        ensures result = 600;
+
+    """
+    Whether path is a page of the administration that takes a POST.
+    No contract: a Bool read from the path.
+    """
+    generic [P: Region]
+    function isManagePost(path: Span[Nat8, P]): Bool;
+
+    """
+    GET /admin: the page, a sign-in first for a browser without a session,
+    403 for an account without the role.
+    """
+    generic [Q: Region, D: Region, W: Region, L: Region]
+    function manage(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        now: Int64): String
+        requires now > 0
+        ensures length(&result) > 0;
+
+    """
+    POST of a path for which isManagePost holds: the proof, a new account, a
+    new one-time password, the second factor reset, a new name, lock,
+    unlock, grant or revoke; 404 for any other path.
+    """
+    generic [Q: Region, D: Region, W: Region, L: Region, P: Region]
+    function managePost(request: &[Request, Q], db: &![Database[Writing], D], world: &[World, W], log: &![Log, L],
+        path: Span[Nat8, P], now: Int64): String
+        requires now > 0
+        ensures length(&result) > 0;
+end module.
